@@ -33,6 +33,18 @@ applescript_escape() {
     printf '%s' "$s"
 }
 
+# Report a delivery problem. The hook's stderr is easy to miss, so it also goes to a
+# small log (last 200 lines) next to the plugin's other data.
+NOTIFIER_LOG="${CLAUDE_PLUGIN_DATA:-$HOME/.claude}/notifier.log"
+log_error() {
+    echo "⚠️ $*" >&2
+    {
+        mkdir -p "$(dirname "$NOTIFIER_LOG")" \
+            && printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$NOTIFIER_LOG" \
+            && tail -n 200 "$NOTIFIER_LOG" > "$NOTIFIER_LOG.tmp" && mv "$NOTIFIER_LOG.tmp" "$NOTIFIER_LOG"
+    } 2>/dev/null || true
+}
+
 # Parse JSON with jq if available, fallback to grep/sed
 parse_json() {
     local input="$1"
@@ -141,9 +153,29 @@ TIMESTAMP="$(date '+%H:%M:%S')"
 DATE="$(date '+%Y-%m-%d')"
 CURRENT_TIME="$(date +%s)"
 
+# Inside a Herdr terminal Herdr sets HC_TERMINAL_ID; `hc get` returns its JSON. "title" is the
+# name Herdr shows in the tab bar (its own notifications use the tab number) and the labels
+# herdr.space / herdr.tab say where it lives, so a click can switch to it.
+HERDR_TITLE="" HERDR_SPACE="" HERDR_TAB="" HERDR_APP=""
+load_herdr_terminal() {
+    [[ -n "${HC_TERMINAL_ID:-}" ]] && command -v hc >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
+    local info
+    info=$(hc get "$HC_TERMINAL_ID" 2>/dev/null | jq -r '[.title // "", .labels["herdr.space"] // "", .labels["herdr.tab"] // ""] | @tsv' 2>/dev/null) || return 0
+    IFS=$'\t' read -r HERDR_TITLE HERDR_SPACE HERDR_TAB <<<"$info" || true
+    # ids go into a shell command line below, so accept only plain ids
+    [[ "$HERDR_SPACE" =~ ^[A-Za-z0-9_-]+$ && "$HERDR_TAB" =~ ^[A-Za-z0-9_-]+$ ]] || { HERDR_SPACE=""; HERDR_TAB=""; }
+    HERDR_APP="$(command -v herdr-app 2>/dev/null || true)"
+}
+
 # Detect which terminal app is running for click-to-activate
 detect_terminal_bundle_id() {
     local term_program="${TERM_PROGRAM:-}"
+
+    # Herdr reports TERM_PROGRAM=ghostty to its programs, so check for it first
+    if [[ -n "${HC_TERMINAL_ID:-}" ]]; then
+        echo "dev.herdr.app"
+        return
+    fi
 
     # Map TERM_PROGRAM to known bundle IDs
     case "$term_program" in
@@ -176,30 +208,53 @@ detect_terminal_bundle_id() {
 
 TERMINAL_BUNDLE_ID="$(detect_terminal_bundle_id)"
 
+# Desktop notification title: the Herdr tab title when there is one (the project folder moves
+# to the subtitle), otherwise the project folder with the session name as subtitle
+load_herdr_terminal
+DESKTOP_TITLE="${HERDR_TITLE:-$PROJECT_DIR}"
+DESKTOP_SUBTITLE="$SESSION_TITLE"
+[[ -n "$HERDR_TITLE" ]] && DESKTOP_SUBTITLE="$PROJECT_DIR"
+
 # Telegram header: bold project name, plus italic session name when known
 TELEGRAM_HEADER="<b>$(html_escape "$PROJECT_DIR")</b>"
 [[ -n "$SESSION_TITLE" ]] && TELEGRAM_HEADER+=" · <i>$(html_escape "$SESSION_TITLE")</i>"
 
 # Helper: send macOS desktop notification (respects ENABLE_DESKTOP toggle)
 # Usage: send_desktop_notification "title" "message" ["sound"]
+# A failure is logged, never silent: terminal-notifier prints "Notifications are not allowed"
+# (and may still exit 0) when macOS has not granted it permission, so its output is checked.
+# osascript is the fallback when terminal-notifier is missing or refused.
 send_desktop_notification() {
     [[ "$ENABLE_DESKTOP" != "true" ]] && return 0
 
     local title="$1"
     local message="$2"
     local sound="${3:-}"
+    local out
 
     if command -v terminal-notifier >/dev/null 2>&1; then
         local args=(-title "$title" -message "$message" -activate "$TERMINAL_BUNDLE_ID")
-        [[ -n "$SESSION_TITLE" ]] && args+=(-subtitle "$SESSION_TITLE")
+        [[ -n "$DESKTOP_SUBTITLE" ]] && args+=(-subtitle "$DESKTOP_SUBTITLE")
         [[ -n "$sound" ]] && args+=(-sound "$sound")
-        terminal-notifier "${args[@]}" 2>/dev/null || true
-    elif command -v osascript >/dev/null 2>&1; then
-        local script="display notification \"$(applescript_escape "$message")\" with title \"$(applescript_escape "$title")\""
-        [[ -n "$SESSION_TITLE" ]] && script="$script subtitle \"$(applescript_escape "$SESSION_TITLE")\""
-        [[ -n "$sound" ]] && script="$script sound name \"$sound\""
-        osascript -e "$script" 2>/dev/null || true
+        # -activate only brings Herdr to the front; -execute also switches to this terminal's tab
+        if [[ -n "$HERDR_APP" && -n "$HERDR_SPACE" && -n "$HERDR_TAB" ]]; then
+            args+=(-execute "'$HERDR_APP' do space.select --id $HERDR_SPACE && '$HERDR_APP' do tab.select --id $HERDR_TAB")
+        fi
+        if out=$(terminal-notifier "${args[@]}" 2>&1) && [[ ! "$out" =~ [Nn]ot\ allowed|Could\ not ]]; then
+            return 0
+        fi
+        log_error "terminal-notifier failed: ${out:-exit $?} (macOS: System Settings > Notifications > terminal-notifier)"
     fi
+
+    if command -v osascript >/dev/null 2>&1; then
+        local script="display notification \"$(applescript_escape "$message")\" with title \"$(applescript_escape "$title")\""
+        [[ -n "$DESKTOP_SUBTITLE" ]] && script="$script subtitle \"$(applescript_escape "$DESKTOP_SUBTITLE")\""
+        [[ -n "$sound" ]] && script="$script sound name \"$sound\""
+        out=$(osascript -e "$script" 2>&1) || log_error "osascript notification failed: $out"
+    else
+        log_error "no desktop notifier available (install terminal-notifier)"
+    fi
+    return 0
 }
 
 # Per-session start file so concurrent sessions don't clobber each other
@@ -298,9 +353,9 @@ case "$HOOK_EVENT" in
 
         TELEGRAM_MESSAGE="$TELEGRAM_HEADER"$'\n'"$EMOJI $ACTION"$'\n'"$(html_escape "$DETAILS")"
         if [[ "$IS_PERMISSION" == "true" || "$IS_ELICITATION" == "true" || "$NOTIFICATION_TYPE" == "agent_needs_input" ]]; then
-            send_desktop_notification "$PROJECT_DIR" "$EMOJI $ACTION - $DETAILS" "Basso"
+            send_desktop_notification "$DESKTOP_TITLE" "$EMOJI $ACTION - $DETAILS" "Basso"
         else
-            send_desktop_notification "$PROJECT_DIR" "$EMOJI $ACTION - $DETAILS"
+            send_desktop_notification "$DESKTOP_TITLE" "$EMOJI $ACTION - $DETAILS"
         fi
         ;;
 
@@ -310,7 +365,7 @@ case "$HOOK_EVENT" in
         ACTION="Task Complete"
         TELEGRAM_MESSAGE="$TELEGRAM_HEADER"$'\n'"$EMOJI $ACTION"
         add_details
-        send_desktop_notification "$PROJECT_DIR" "$EMOJI $ACTION${PREVIEW:+ - $PREVIEW}" "Hero"
+        send_desktop_notification "$DESKTOP_TITLE" "$EMOJI $ACTION${PREVIEW:+ - $PREVIEW}" "Hero"
         ;;
 
     "StopFailure")
@@ -327,7 +382,7 @@ case "$HOOK_EVENT" in
         DETAILS="$(truncate_text "${DETAILS:-$MESSAGE}" 100)"
         TELEGRAM_MESSAGE="$TELEGRAM_HEADER"$'\n'"$EMOJI $ACTION"
         [[ -n "$DETAILS" ]] && TELEGRAM_MESSAGE+=$'\n'"$(html_escape "$DETAILS")"
-        send_desktop_notification "$PROJECT_DIR" "$EMOJI $ACTION${DETAILS:+ - $DETAILS}" "Basso"
+        send_desktop_notification "$DESKTOP_TITLE" "$EMOJI $ACTION${DETAILS:+ - $DETAILS}" "Basso"
         ;;
 
     "SessionEnd")
@@ -336,7 +391,7 @@ case "$HOOK_EVENT" in
         ACTION="Session Ended"
         TELEGRAM_MESSAGE="$TELEGRAM_HEADER"$'\n'"$EMOJI $ACTION"
         [[ -n "$DURATION_TEXT" ]] && TELEGRAM_MESSAGE+=$'\n'"⏱ $DURATION_TEXT"
-        send_desktop_notification "$PROJECT_DIR" "$EMOJI $ACTION${DURATION_TEXT:+ (⏱ $DURATION_TEXT)}" "Submarine"
+        send_desktop_notification "$DESKTOP_TITLE" "$EMOJI $ACTION${DURATION_TEXT:+ (⏱ $DURATION_TEXT)}" "Submarine"
 
         # Clean up session start file
         rm -f "$SESSION_START_FILE"
@@ -348,7 +403,7 @@ case "$HOOK_EVENT" in
         ACTION="Unknown Event: $HOOK_EVENT"
         MSG_PREVIEW="$(truncate_text "$MESSAGE" 80)"
         TELEGRAM_MESSAGE="$TELEGRAM_HEADER"$'\n'"$EMOJI $(html_escape "$ACTION")"$'\n'"$(html_escape "$MSG_PREVIEW")"
-        send_desktop_notification "$PROJECT_DIR" "$EMOJI $ACTION"
+        send_desktop_notification "$DESKTOP_TITLE" "$EMOJI $ACTION"
         ;;
 esac
 
