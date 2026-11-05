@@ -56,6 +56,12 @@ Test the notification system without waiting for actual Claude Code events:
 
 You should receive 7 Telegram notifications: one for each of the six event types below, plus one generic notification.
 
+The desktop path has its own offline tests. They run the handler against stubs only (no real notifier, no Telegram), so nothing pops up:
+
+```bash
+./scripts/test-desktop-notifications.sh
+```
+
 ## Notification Types
 
 | Event | Emoji | Trigger | Information Included |
@@ -79,7 +85,7 @@ Telegram:
 ...full reply...</blockquote>
 ```
 
-Desktop: the project is the title, the session name is the subtitle.
+Desktop: the project is the title, the session name is the subtitle. Inside [Herdr](#herdr) the tab title is the title and the project the subtitle.
 
 In Telegram, Claude's full final message (`last_assistant_message`) appears in a collapsed blockquote: the first few lines show, and you tap it to expand the rest. Inline-code backticks and `**` are stripped, and the text is capped at 3500 characters to stay under Telegram's message limit. The desktop notification shows only the first non-empty line, capped at 120 characters. The duration line appears only when the handler saw this session's SessionStart.
 
@@ -167,6 +173,15 @@ Or use `/hooks` command and delete specific hooks interactively.
    ls -la scripts/claude-notification-handler.sh
    # Should show: -rwxr-xr-x (executable)
    ```
+
+### Desktop Notification Does Not Appear
+
+Desktop delivery problems are never silent: the handler writes them to stderr and to `notifier.log` (last 200 lines), in the plugin's data directory (`$CLAUDE_PLUGIN_DATA`, normally `~/.claude/plugins/data/session-notifier-shdennlin-notifier/`; `~/.claude/` when the script runs outside the plugin). No `notifier.log` means nothing has failed yet.
+
+- `terminal-notifier failed: ... Notifications are not allowed for this application`: macOS has not allowed it to post notifications. Open **System Settings > Notifications > terminal-notifier** and allow them. Meanwhile the handler falls back to `osascript`, which works but has no click-to-activate.
+- `osascript notification failed: ...`: macOS refused that too; check the same pane and any Focus mode.
+- `no desktop notifier available`: macOS, but neither `terminal-notifier` nor `osascript` was found on the hook's `PATH`.
+- Off macOS the desktop channel is skipped silently (Telegram is unaffected).
 
 ### Script Errors
 
@@ -263,7 +278,18 @@ brew install terminal-notifier
 - VS Code integrated terminal
 - Any other terminal (auto-detected via frontmost app fallback)
 
-**Note:** Due to macOS terminal limitations, notifications bring the terminal app to the front but cannot navigate to a specific tab. You'll need to manually locate the correct tab after clicking.
+**Note:** Due to macOS terminal limitations, notifications bring the terminal app to the front but cannot navigate to a specific tab. You'll need to manually locate the correct tab after clicking. [Herdr](#herdr) is the exception.
+
+**Permission:** the first time, macOS must allow `terminal-notifier` to post notifications (**System Settings > Notifications**). If it has not, see [Desktop Notification Does Not Appear](#desktop-notification-does-not-appear).
+
+#### Herdr
+
+Inside a [Herdr](https://herdr.dev) terminal the desktop notification is more specific. It applies only when `HC_TERMINAL_ID` is set (Herdr sets it) **and** `herdr-app` is on the hook's `PATH`; with no Herdr, or on a machine with no Herdr app, nothing here changes.
+
+- **Title:** the terminal title Herdr shows in its tab bar, read with `hc get $HC_TERMINAL_ID` (needs `hc` and `jq`). The project folder moves to the subtitle. Herdr's own notification shows the space name and the tab number.
+- **Click:** brings Herdr to the front (it reports `TERM_PROGRAM=ghostty`, so that variable is not used) and selects that terminal's space and tab with `herdr-app do space.select` / `tab.select`. If the ids cannot be read, the click only activates Herdr.
+
+The plugin does not touch Herdr's built-in "finished" toast; that one comes from Herdr itself and can appear alongside this notification.
 
 **Disabling Notifications:**
 
