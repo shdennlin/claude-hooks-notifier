@@ -157,8 +157,15 @@ CURRENT_TIME="$(date +%s)"
 # name Herdr shows in the tab bar (its own notifications use the tab number) and the labels
 # herdr.space / herdr.tab say where it lives, so a click can switch to it.
 HERDR_TITLE="" HERDR_SPACE="" HERDR_TAB="" HERDR_APP=""
+
+# Only treat this as Herdr when its desktop CLI is there too: HC_TERMINAL_ID alone is also set in
+# terminals that live where there is no Herdr app to activate or switch (e.g. a remote machine)
+in_herdr() {
+    [[ -n "${HC_TERMINAL_ID:-}" ]] && command -v herdr-app >/dev/null 2>&1
+}
+
 load_herdr_terminal() {
-    [[ -n "${HC_TERMINAL_ID:-}" ]] && command -v hc >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
+    in_herdr && command -v hc >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 || return 0
     local info
     info=$(hc get "$HC_TERMINAL_ID" 2>/dev/null | jq -r '[.title // "", .labels["herdr.space"] // "", .labels["herdr.tab"] // ""] | @tsv' 2>/dev/null) || return 0
     IFS=$'\t' read -r HERDR_TITLE HERDR_SPACE HERDR_TAB <<<"$info" || true
@@ -172,7 +179,7 @@ detect_terminal_bundle_id() {
     local term_program="${TERM_PROGRAM:-}"
 
     # Herdr reports TERM_PROGRAM=ghostty to its programs, so check for it first
-    if [[ -n "${HC_TERMINAL_ID:-}" ]]; then
+    if in_herdr; then
         echo "dev.herdr.app"
         return
     fi
@@ -226,6 +233,8 @@ TELEGRAM_HEADER="<b>$(html_escape "$PROJECT_DIR")</b>"
 # osascript is the fallback when terminal-notifier is missing or refused.
 send_desktop_notification() {
     [[ "$ENABLE_DESKTOP" != "true" ]] && return 0
+    # terminal-notifier / osascript are macOS tools: stay silent elsewhere (Telegram still works)
+    [[ "$(uname -s)" == "Darwin" ]] || return 0
 
     local title="$1"
     local message="$2"
