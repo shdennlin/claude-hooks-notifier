@@ -266,8 +266,12 @@ send_desktop_notification() {
     return 0
 }
 
-# Per-session start file so concurrent sessions don't clobber each other
-SESSION_START_FILE="$HOME/.claude/session_start.${SESSION_ID:-default}.tmp"
+# Per-session start file so concurrent sessions don't clobber each other.
+# Without a session_id there is no per-session file, so it stays empty (never a shared default).
+SESSION_START_FILE=""
+if [[ -n "$SESSION_ID" ]]; then
+    SESSION_START_FILE="$HOME/.claude/session_start.${SESSION_ID}.tmp"
+fi
 
 # Session duration, only when this session's start time is known
 DURATION_TEXT=""
@@ -320,7 +324,9 @@ case "$HOOK_EVENT" in
         # Silent on purpose: the hook still runs for the start time (the
         # duration on Task Complete / Session Ended) and the auto title above.
         find "$HOME/.claude" -maxdepth 1 -name 'session_start.*.tmp' -mtime +1 -delete 2>/dev/null || true
-        echo "$CURRENT_TIME" > "$SESSION_START_FILE"
+        if [[ -n "$SESSION_START_FILE" ]]; then
+            echo "$CURRENT_TIME" > "$SESSION_START_FILE"
+        fi
         exit 0
         ;;
 
@@ -403,7 +409,9 @@ case "$HOOK_EVENT" in
         send_desktop_notification "$DESKTOP_TITLE" "$EMOJI $ACTION${DURATION_TEXT:+ (⏱ $DURATION_TEXT)}" "Submarine"
 
         # Clean up session start file
-        rm -f "$SESSION_START_FILE"
+        if [[ -n "$SESSION_START_FILE" ]]; then
+            rm -f "$SESSION_START_FILE"
+        fi
         ;;
 
     *)
