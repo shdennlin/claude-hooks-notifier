@@ -80,6 +80,9 @@ LAST_MESSAGE=$(parse_json "$INPUT" "last_assistant_message")
 # Config precedence: plugin userConfig (CLAUDE_PLUGIN_OPTION_*) > legacy env vars > default
 TELEGRAM_BOT_TOKEN="${CLAUDE_PLUGIN_OPTION_TELEGRAM_BOT_TOKEN:-${TELEGRAM_BOT_TOKEN:-}}"
 TELEGRAM_CHAT_ID="${CLAUDE_PLUGIN_OPTION_TELEGRAM_CHAT_ID:-${TELEGRAM_CHAT_ID:-}}"
+# curl config file holding `url = "https://api.telegram.org/bot<TOKEN>/sendMessage"`.
+# When it exists it is used instead of TELEGRAM_BOT_TOKEN.
+TELEGRAM_CURL_CONFIG="${CLAUDE_NOTIFY_TELEGRAM_CONFIG:-$HOME/.config/claude-notifier/telegram.curl}"
 
 # Notification toggles (set to "false" to disable)
 ENABLE_TELEGRAM="${CLAUDE_PLUGIN_OPTION_NOTIFY_TELEGRAM:-${CLAUDE_NOTIFY_TELEGRAM:-true}}"
@@ -135,10 +138,21 @@ if [[ "$HOOK_EVENT" == "SessionStart" && "$SOURCE" == "startup" && "$ENABLE_AUTO
     fi
 fi
 
-# Check for Telegram credentials
-if [[ "$ENABLE_TELEGRAM" == "true" && ( -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ) ]]; then
-    echo "⚠️ Telegram notification skipped: Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
-    ENABLE_TELEGRAM="false"
+# Check for Telegram credentials. The config file holds the bot token, so it is refused
+# when group or others have any access to it.
+if [[ "$ENABLE_TELEGRAM" == "true" ]]; then
+    if [[ -e "$TELEGRAM_CURL_CONFIG" ]]; then
+        if [[ ! -O "$TELEGRAM_CURL_CONFIG" || "$(ls -ldL "$TELEGRAM_CURL_CONFIG")" != -r??------* ]]; then
+            log_error "Telegram notification skipped: $TELEGRAM_CURL_CONFIG must be your own file with mode 600"
+            ENABLE_TELEGRAM="false"
+        fi
+    else
+        TELEGRAM_CURL_CONFIG=""
+    fi
+    if [[ -z "$TELEGRAM_CHAT_ID" || ( -z "$TELEGRAM_CURL_CONFIG" && -z "$TELEGRAM_BOT_TOKEN" ) ]]; then
+        echo "⚠️ Telegram notification skipped: Set TELEGRAM_CHAT_ID and the bot token (see README)"
+        ENABLE_TELEGRAM="false"
+    fi
 fi
 
 # Exit early if both are disabled
@@ -424,6 +438,13 @@ case "$HOOK_EVENT" in
         ;;
 esac
 
+# The bot token is part of the URL, so the URL reaches curl through --config: arguments are
+# visible to every process that can list processes. Without a config file the same line comes
+# from a pipe (printf is a shell builtin, so it starts no process that would show the token).
+telegram_url_config() {
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN"
+}
+
 # Send Telegram notification with retry logic
 send_telegram_notification() {
     local max_retries=3
@@ -433,10 +454,10 @@ send_telegram_notification() {
     while [[ $attempt -le $max_retries ]]; do
         # Send with 10-second timeout
         HTTP_CODE=$(curl -s -w "%{http_code}" -o /dev/null --max-time 10 -X POST \
-            "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
+            --config "${TELEGRAM_CURL_CONFIG:-/dev/fd/4}" \
             -d "chat_id=$TELEGRAM_CHAT_ID" \
             --data-urlencode "text=$TELEGRAM_MESSAGE" \
-            -d "parse_mode=HTML" 2>/dev/null)
+            -d "parse_mode=HTML" 2>/dev/null 4< <(telegram_url_config))
 
         # Check if curl succeeded
         CURL_EXIT=$?

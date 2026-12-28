@@ -30,6 +30,19 @@ Change options later in `/config`, or run `/plugin configure session-notifier`.
 
 To try it without installing: `claude --plugin-dir .`, then `/plugin configure session-notifier`.
 
+### Bot token in a file
+
+The token can also live in a file only you can read. When the file exists, it is used instead of the plugin option and `TELEGRAM_BOT_TOKEN`; the chat ID still comes from the option or `TELEGRAM_CHAT_ID`. This asks for the token without showing it (bash and zsh):
+
+```bash
+mkdir -p ~/.config/claude-notifier
+printf 'Bot token: '; read -rs T; echo
+(umask 077; printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$T" > ~/.config/claude-notifier/telegram.curl)
+chmod 600 ~/.config/claude-notifier/telegram.curl; unset T
+```
+
+A file that group or others can access is refused, and the reason is written to the notifier log. Set `CLAUDE_NOTIFY_TELEGRAM_CONFIG` to use another path. The token never appears in curl's arguments, with or without the file.
+
 ### Upgrading from manual hooks
 
 Remove the old `claude-notification-handler.sh` entries from `~/.claude/settings.json` (or `.claude/settings.json`), otherwise every event notifies twice. Existing `TELEGRAM_BOT_TOKEN` / `CLAUDE_NOTIFY_*` environment variables still work as a fallback; plugin options take precedence.
@@ -150,20 +163,21 @@ Or use `/hooks` command and delete specific hooks interactively.
 
 ### No Notifications Received
 
-1. **Check environment variables:**
+1. **Check that the settings exist** (without printing the token):
    ```bash
-   echo $TELEGRAM_BOT_TOKEN
+   ls -l ~/.config/claude-notifier/telegram.curl   # -rw-------, if you use the file
+   echo "${TELEGRAM_BOT_TOKEN:+token is set}"
    echo $TELEGRAM_CHAT_ID
    ```
 
-2. **Verify bot token and chat ID:**
+2. **Verify the bot token** (with the file):
    ```bash
-   curl "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/getMe"
+   sed 's/sendMessage/getMe/' ~/.config/claude-notifier/telegram.curl | curl --config -
    ```
 
-3. **Test manually:**
+3. **Test manually** (with the file):
    ```bash
-   curl -X POST "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" \
+   curl -X POST --config ~/.config/claude-notifier/telegram.curl \
      -d "chat_id=$TELEGRAM_CHAT_ID" \
      -d "text=Test message"
    ```
